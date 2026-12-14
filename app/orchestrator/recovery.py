@@ -60,7 +60,12 @@ class RecoveryManager:
         waiting_approval_count = 0
 
         for task in tasks:
-            if task.status == "running":
+            if task.status == "failed" and task.approval_status != "rejected":
+                # Agents are idempotent, so a failed step can be run again.
+                task.status = "pending"
+                task.retry_count = 0
+                recovered_running += 1
+            elif task.status == "running":
                 task.status = "pending"
                 recovered_running += 1
             elif task.status == "completed":

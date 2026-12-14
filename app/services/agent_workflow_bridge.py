@@ -4,12 +4,19 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
-from psycopg import sql
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agents.compatibility import CompatibilityAnalysisAgent
 from app.agents.discovery import DiscoveryAgent
+from app.agents.migration import (
+    ConstraintAgent,
+    DataMigrationAgent,
+    MigrationPlannerAgent,
+    PostMigrationValidationAgent,
+    StoredProcedureAgent,
+    TableStructureAgent,
+)
 from app.agents.specialized import (
     ApplicationCodeMigrationAgent,
     ConfigurationMigrationAgent,
@@ -22,6 +29,7 @@ from app.core.config import get_settings
 from app.models.input_source import InputSource
 from app.models.ir import IRColumn, IRRoutine, IRTable, NormalizedDatabaseIR
 from app.models.orchestration import MigrationWorkflow, WorkflowTask
+from app.orchestrator.recovery import TransientTaskError
 
 
 class AgentMigrationBridge:
@@ -54,14 +62,10 @@ class AgentMigrationBridge:
         *,
         workflow: MigrationWorkflow,
         input_source: InputSource | None,
-        schema_name: str = "public",
     ) -> NormalizedDatabaseIR:
         settings = get_settings()
-        meta = (
-            getattr(input_source, "metadata_json", None)
-            or getattr(input_source, "metadata", None)
-            or {}
-        )
+        meta = getattr(input_source, "metadata_json", None) or {}
+        schema_name = meta.get("schema_name") or "public"
         dump_path_raw = meta.get("stored_path") or meta.get("file_path")
         dump_format = meta.get("dump_format") or "plain_sql"
 
@@ -76,7 +80,7 @@ class AgentMigrationBridge:
                 target_version=workflow.target_version,
             )
 
-        if not settings.source_postgres_url:
+        if not settings.source_postgres_url or getattr(input_source, "input_type", None) != "live_database":
             return NormalizedDatabaseIR(
                 project_id=workflow.project_id,
                 input_id=workflow.input_id,
@@ -200,181 +204,61 @@ class AgentMigrationBridge:
         }
 
     @classmethod
-    def run_live_migration_task(
+    def run_migration_step(
         cls,
         db: Session,
         workflow: MigrationWorkflow,
-        *,
-        schema_name: str = "public",
-        sync_missing_columns: bool = True,
+        task_key: str,
     ) -> dict[str, Any]:
-        settings = get_settings()
-        if not settings.source_postgres_url or not settings.target_postgres_url:
-            raise ValueError("SOURCE_POSTGRES_URL and TARGET_POSTGRES_URL must both be set.")
+        """Hand one migration task to its agent. Dump inputs are assessment-only."""
+        input_source = db.get(InputSource, workflow.input_id)
+        if input_source is None or input_source.input_type != "live_database":
+            return {"skipped": True, "reason": "Only live_database inputs are migrated."}
 
-        table_results: list[dict[str, Any]] = []
-        routine_results: list[dict[str, Any]] = []
-        q_schema = sql.Identifier(schema_name)
-
-        with (
-            psycopg.connect(settings.source_postgres_url) as src_conn,
-            psycopg.connect(settings.target_postgres_url, autocommit=True) as tgt_conn,
-            src_conn.cursor() as src_cur,
-            tgt_conn.cursor() as tgt_cur,
-        ):
-            src_tables = [
-                r[0]
-                for r in src_cur.execute(
-                    """
-                    SELECT table_name
-                    FROM information_schema.tables
-                    WHERE table_schema = %s AND table_type = 'BASE TABLE'
-                    ORDER BY table_name;
-                    """,
-                    (schema_name,),
-                ).fetchall()
-            ]
-            tgt_tables = {
-                r[0]
-                for r in tgt_cur.execute(
-                    """
-                    SELECT table_name
-                    FROM information_schema.tables
-                    WHERE table_schema = %s AND table_type = 'BASE TABLE'
-                    ORDER BY table_name;
-                    """,
-                    (schema_name,),
-                ).fetchall()
-            }
-
-            for table in src_tables:
-                src_cols = src_cur.execute(
-                    """
-                    SELECT column_name, data_type, is_nullable
-                    FROM information_schema.columns
-                    WHERE table_schema = %s AND table_name = %s
-                    ORDER BY ordinal_position;
-                    """,
-                    (schema_name, table),
-                ).fetchall()
-                src_col_names = [c[0] for c in src_cols]
-                q_table = sql.Identifier(table)
-                q_cols = sql.SQL(", ").join(sql.Identifier(c) for c in src_col_names)
-                q_ph = sql.SQL(", ").join(sql.Placeholder() for _ in src_col_names)
-
-                if table not in tgt_tables:
-                    col_defs = [
-                        sql.SQL("{} {}{}").format(
-                            sql.Identifier(cname),
-                            sql.SQL(dtype),
-                            sql.SQL(" NOT NULL") if null == "NO" else sql.SQL(""),
-                        )
-                        for cname, dtype, null in src_cols
-                    ]
-                    if col_defs:
-                        tgt_cur.execute(
-                            sql.SQL("CREATE TABLE IF NOT EXISTS {}.{} ({});").format(
-                                q_schema, q_table, sql.SQL(", ").join(col_defs)
-                            )
-                        )
-                    rows = src_cur.execute(
-                        sql.SQL("SELECT {} FROM {}.{};").format(q_cols, q_schema, q_table)
-                    ).fetchall()
-                    if rows and src_col_names:
-                        tgt_cur.executemany(
-                            sql.SQL("INSERT INTO {}.{} ({}) VALUES ({});").format(
-                                q_schema, q_table, q_cols, q_ph
-                            ),
-                            rows,
-                        )
-                    table_results.append(
-                        {
-                            "table": f"{schema_name}.{table}",
-                            "action": "created_and_migrated",
-                            "rows_migrated": len(rows),
-                        }
-                    )
-                else:
-                    tgt_cols = tgt_cur.execute(
-                        """
-                        SELECT column_name, data_type
-                        FROM information_schema.columns
-                        WHERE table_schema = %s AND table_name = %s
-                        ORDER BY ordinal_position;
-                        """,
-                        (schema_name, table),
-                    ).fetchall()
-                    tgt_map = {c[0]: c[1] for c in tgt_cols}
-                    added_cols: list[str] = []
-
-                    for cname, dtype, _ in src_cols:
-                        if cname not in tgt_map and sync_missing_columns:
-                            tgt_cur.execute(
-                                sql.SQL("ALTER TABLE {}.{} ADD COLUMN {} {};").format(
-                                    q_schema, q_table, sql.Identifier(cname), sql.SQL(dtype)
-                                )
-                            )
-                            added_cols.append(cname)
-
-                    refreshed_tgt = {
-                        r[0]
-                        for r in tgt_cur.execute(
-                            """
-                            SELECT column_name
-                            FROM information_schema.columns
-                            WHERE table_schema = %s AND table_name = %s;
-                            """,
-                            (schema_name, table),
-                        ).fetchall()
-                    }
-                    common_cols = [c for c in src_col_names if c in refreshed_tgt]
-                    q_common = sql.SQL(", ").join(sql.Identifier(c) for c in common_cols)
-                    q_common_ph = sql.SQL(", ").join(sql.Placeholder() for _ in common_cols)
-
-                    rows = src_cur.execute(
-                        sql.SQL("SELECT {} FROM {}.{};").format(q_common, q_schema, q_table)
-                    ).fetchall()
-                    if rows and common_cols:
-                        tgt_cur.executemany(
-                            sql.SQL(
-                                "INSERT INTO {}.{} ({}) VALUES ({}) ON CONFLICT DO NOTHING;"
-                            ).format(q_schema, q_table, q_common, q_common_ph),
-                            rows,
-                        )
-
-                    table_results.append(
-                        {
-                            "table": f"{schema_name}.{table}",
-                            "action": "checked_structure_and_synced",
-                            "columns_added": added_cols,
-                            "rows_migrated": len(rows),
-                        }
-                    )
-
-            routine_rows = src_cur.execute(
-                """
-                SELECT
-                    p.proname,
-                    pg_get_functiondef(p.oid)
-                FROM pg_proc p
-                JOIN pg_namespace n ON n.oid = p.pronamespace
-                WHERE n.nspname = %s AND p.prokind IN ('f', 'p')
-                ORDER BY p.proname;
-                """,
-                (schema_name,),
-            ).fetchall()
-
-            for rname, rdef in routine_rows:
-                if rdef and rdef.strip():
-                    tgt_cur.execute(rdef)
-                    routine_results.append({"routine": f"{schema_name}.{rname}", "status": "applied"})
-
-        return {
-            "status": "migrated",
-            "schema_name": schema_name,
-            "tables": table_results,
-            "routines": routine_results,
+        schema = (input_source.metadata_json or {}).get("schema_name") or "public"
+        versions = {
+            "source_version": workflow.source_version,
+            "target_version": workflow.target_version,
         }
+
+        def previous(key: str) -> dict[str, Any]:
+            return cls._get_step_output(db, workflow, key)
+
+        planned = {t["table"]: t for t in previous("migration_plan").get("tables", [])}
+        approved = {n: t for n, t in planned.items() if t["action"] == "map_then_copy"}
+
+        try:
+            if task_key == "migration_plan":
+                return MigrationPlannerAgent.plan(schema, **versions)
+            if task_key == "migrate_stored_procedures":
+                return StoredProcedureAgent.run(schema)
+            if task_key == "migrate_table_structure":
+                deferred = {
+                    r["routine"]
+                    for r in previous("migrate_stored_procedures").get("routines", [])
+                    if r["status"] == "deferred"
+                }
+                return TableStructureAgent.run(schema, deferred, planned)
+
+            structure = previous("migrate_table_structure").get("tables", [])
+            if task_key == "migrate_table_data":
+                return DataMigrationAgent.run(schema, structure, approved)
+            if task_key == "migrate_constraints":
+                return ConstraintAgent.run(schema, structure)
+            if task_key == "post_migration_validation":
+                result = PostMigrationValidationAgent.run(
+                    schema,
+                    data=previous("migrate_table_data").get("tables", []),
+                    constraint_failures=previous("migrate_constraints").get("failed", []),
+                    approved=approved,
+                    **versions,
+                )
+                return result
+        except psycopg.OperationalError as exc:
+            # Dropped connection or a Neon compute waking up: safe to retry, agents are idempotent.
+            raise TransientTaskError(f"Database connection problem: {exc}") from exc
+
+        raise ValueError(f"Unknown migration task '{task_key}'.")
 
     @classmethod
     def run_validation_and_report_task(cls, db: Session, workflow: MigrationWorkflow) -> dict[str, Any]:

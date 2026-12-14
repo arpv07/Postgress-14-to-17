@@ -80,6 +80,14 @@ class DiscoveryAgent:
         return default_schema, cleaned
 
     @staticmethod
+    def _statement_end(sql_text: str, start: int) -> int:
+        """Index just past the next ';' that is not inside a quoted or $$ body."""
+        for token in re.finditer(r"'(?:[^']|'')*'|(\$[A-Za-z_]*\$).*?\1|;", sql_text[start:], re.DOTALL):
+            if token.group(0) == ";":
+                return start + token.end()
+        return len(sql_text)
+
+    @staticmethod
     def _split_top_level_commas(body: str) -> list[str]:
         parts: list[str] = []
         buf: list[str] = []
@@ -376,7 +384,7 @@ class DiscoveryAgent:
                     routine_type=rtype,
                     language=lang,
                     return_type=ret_type,
-                    definition=m.group(0).strip(),
+                    definition=sql_text[m.start() : cls._statement_end(sql_text, m.end())].strip(),
                 )
             )
             dependencies.append(

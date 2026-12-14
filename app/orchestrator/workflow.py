@@ -5,7 +5,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.core.database import SessionLocal
 from app.models.input_source import InputSource
@@ -24,10 +24,11 @@ def _default_executors(db: Session | None = None) -> dict[str, TaskExecutor]:
     """Executors backed by your discovery, compatibility, remediation, validation, migration, and reporting agents."""
 
     def _with_session(fn: Callable[[Session, MigrationWorkflow], dict[str, Any]], task: WorkflowTask) -> dict[str, Any]:
-        if db is not None:
-            wf = db.get(MigrationWorkflow, task.workflow_id)
+        session = db or object_session(task)
+        if session is not None:
+            wf = session.get(MigrationWorkflow, task.workflow_id)
             if wf is not None:
-                return fn(db, wf)
+                return fn(session, wf)
         with SessionLocal() as local_db:
             wf = local_db.get(MigrationWorkflow, task.workflow_id)
             if wf is None:
@@ -76,22 +77,36 @@ def _default_executors(db: Session | None = None) -> dict[str, TaskExecutor]:
         }
 
     def reporting_step(task: WorkflowTask, ctx: dict[str, Any]) -> dict[str, Any]:
-        migration_out = _with_session(AgentMigrationBridge.run_live_migration_task, task)
         out = _with_session(AgentMigrationBridge.run_validation_and_report_task, task)
         return {
             "step": task.task_key,
             "report_status": "ready",
-            "migration": migration_out,
             "report": out["report"],
         }
 
-    return {
+    def migration_step(task: WorkflowTask, ctx: dict[str, Any]) -> dict[str, Any]:
+        return _with_session(
+            lambda session, wf: AgentMigrationBridge.run_migration_step(session, wf, task.task_key),
+            task,
+        )
+
+    executors: dict[str, TaskExecutor] = {
         "validate_and_discover": discover_step,
         "compatibility_analysis": compat_step,
         "remediation_proposals": remediation_step,
         "validation_and_gate": validation_step,
         "readiness_report": reporting_step,
     }
+    for key in (
+        "migration_plan",
+        "migrate_stored_procedures",
+        "migrate_table_structure",
+        "migrate_table_data",
+        "migrate_constraints",
+        "post_migration_validation",
+    ):
+        executors[key] = migration_step
+    return executors
 
 
 class WorkflowOrchestrator:
@@ -198,7 +213,7 @@ class WorkflowOrchestrator:
             workflow.current_wave = task.wave
             task.status = "running"
             task.error_message = None
-            db.flush()
+            db.commit()
 
             try:
                 output = TaskDispatcher.execute_task(task, context, executors)
@@ -301,6 +316,14 @@ class WorkflowOrchestrator:
         target = next((t for t in tasks if t.task_key == task_key), None)
         if target is None:
             raise ValueError(f"Task '{task_key}' not found in workflow '{workflow_id}'.")
+
+        done = {t.task_key for t in tasks if t.status == "completed"}
+        if (
+            target.status in {"completed", "failed"}
+            or not (target.requires_human_approval or target.status == "waiting_human_approval")
+            or not set(target.depends_on_json or []) <= done
+        ):
+            raise ValueError(f"Task '{task_key}' is not waiting for approval.")
 
         if approved:
             target.approval_status = "approved"
