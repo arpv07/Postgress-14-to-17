@@ -33,3 +33,6 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+
+# Generated migration reports
+artifacts/

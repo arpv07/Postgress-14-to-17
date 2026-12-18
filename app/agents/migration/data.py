@@ -101,8 +101,18 @@ def _copy_into(src, tgt, source_table, stage, source_names, stage_names) -> None
             into.write(chunk)
 
 
+
 def _match(columns: list[str]) -> sql.Composable:
-    return sql.SQL(" AND ").join(sql.SQL("t.{c} = s.{c}").format(c=sql.Identifier(k)) for k in columns)
+    """Match records using the approved key columns."""
+    if not columns:
+        raise ValueError("At least one match column is required.")
+
+    return sql.SQL(" AND ").join(
+        sql.SQL("t.{c} = s.{c}").format(
+            c=sql.Identifier(column)
+        )
+        for column in columns
+    )
 
 
 def analyse_mapping(
@@ -190,6 +200,8 @@ def _advance_sequences(tgt: psycopg.Connection, schema: str, table: str, columns
             )
 
 
+
+
 def _copy_table(
     src: psycopg.Connection,
     tgt: psycopg.Connection,
@@ -198,66 +210,126 @@ def _copy_table(
     added_columns: list[str],
     mapping: dict[str, Any] | None = None,
 ) -> dict[str, int]:
+    """
+    Insert source records that do not exist in target.
+
+    Existing target rows are never updated or deleted.
+    """
     source_names, names = column_pairs(table, mapping)
+
     target_name = sql.Identifier(schema, table.name)
     stage = sql.Identifier("pg_temp", "_migration_stage")
-    cols = sql.SQL(", ").join(map(sql.Identifier, names))
+    cols = sql.SQL(", ").join(
+        map(sql.Identifier, names)
+    )
 
-    tgt.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(stage))
     tgt.execute(
-        sql.SQL("CREATE TEMP TABLE _migration_stage ON COMMIT DROP AS SELECT {} FROM {} WITH NO DATA").format(
-            cols, target_name
+        sql.SQL("DROP TABLE IF EXISTS {}").format(stage)
+    )
+
+    tgt.execute(
+        sql.SQL(
+            """
+            CREATE TEMP TABLE _migration_stage
+            ON COMMIT DROP
+            AS SELECT {} FROM {} WITH NO DATA
+            """
+        ).format(
+            cols,
+            target_name,
         )
     )
-    _copy_into(src, tgt, target_name, stage, source_names, names)
-    staged = tgt.execute(sql.SQL("SELECT count(*) FROM {}").format(stage)).fetchone()[0]
 
-    # User triggers must not fire again for data that already ran them on the source.
-    triggers = [
-        r[0]
-        for r in tgt.execute(
-            "SELECT tgname FROM pg_catalog.pg_trigger "
-            "WHERE tgrelid = %s::pg_catalog.regclass AND NOT tgisinternal AND tgenabled = 'O'",
-            (target_name.as_string(tgt),),
-        ).fetchall()
-    ]
-    for trigger in triggers:
-        tgt.execute(sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(target_name, sql.Identifier(trigger)))
+    _copy_into(
+        src,
+        tgt,
+        sql.Identifier(schema, table.name),
+        stage,
+        source_names,
+        names,
+    )
 
-    key = mapping["match_on"] if mapping else table.key_columns
+    staged = tgt.execute(
+        sql.SQL("SELECT count(*) FROM {}").format(stage)
+    ).fetchone()[0]
+
+    key = (
+        mapping["match_on"]
+        if mapping
+        else table.key_columns
+    )
+
     conflicts = 0
+
     if key:
         match = _match(key)
-        backfill = [c for c in added_columns if c in names and c not in key]
-        if backfill:
-            tgt.execute(
-                sql.SQL("UPDATE {} AS t SET {} FROM {} AS s WHERE {}").format(
-                    target_name,
-                    sql.SQL(", ").join(
-                        sql.SQL("{c} = s.{c}").format(c=sql.Identifier(c)) for c in backfill
-                    ),
-                    stage,
-                    match,
-                )
-            )
-        # Same key, different values: left untouched and reported for a human.
+
+        # Existing records are intentionally not updated.
+        # Differences are reported for review.
         conflicts = tgt.execute(
-            sql.SQL("SELECT count(*) FROM {} AS s JOIN {} AS t ON {} WHERE {} <> {}").format(
-                stage, target_name, match, _row_text("s", names), _row_text("t", names)
+            sql.SQL(
+                """
+                SELECT count(*)
+                FROM {} AS s
+                JOIN {} AS t ON {}
+                WHERE {} IS DISTINCT FROM {}
+                """
+            ).format(
+                stage,
+                target_name,
+                match,
+                _row_text("s", names),
+                _row_text("t", names),
             )
         ).fetchone()[0]
+
         insert = sql.SQL(
-            "INSERT INTO {} ({}) OVERRIDING SYSTEM VALUE "
-            "SELECT {} FROM {} AS s WHERE NOT EXISTS (SELECT 1 FROM {} AS t WHERE {})"
-        ).format(target_name, cols, cols, stage, target_name, match)
+            """
+            INSERT INTO {} ({})
+            OVERRIDING SYSTEM VALUE
+            SELECT {}
+            FROM {} AS s
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM {} AS t
+                WHERE {}
+            )
+            """
+        ).format(
+            target_name,
+            cols,
+            cols,
+            stage,
+            target_name,
+            match,
+        )
+
     else:
-        # No key: compare whole rows and keep duplicates exactly as often as the source has them.
+        # Without a reliable key, only exact full-row matches can
+        # be recognised. This cannot identify renamed or changed records.
         insert = sql.SQL(
-            "INSERT INTO {target} ({cols}) OVERRIDING SYSTEM VALUE "
-            "SELECT {cols} FROM (SELECT s.*, {s_row} AS _k, "
-            "        row_number() OVER (PARTITION BY {s_row}) AS _n FROM {stage} AS s) AS s "
-            "LEFT JOIN (SELECT {t_row} AS _k, count(*) AS _have FROM {target} AS t GROUP BY 1) AS h "
-            "USING (_k) WHERE s._n > coalesce(h._have, 0)"
+            """
+            INSERT INTO {target} ({cols})
+            OVERRIDING SYSTEM VALUE
+            SELECT {cols}
+            FROM (
+                SELECT
+                    s.*,
+                    {s_row} AS _k,
+                    row_number() OVER (
+                        PARTITION BY {s_row}
+                    ) AS _n
+                FROM {stage} AS s
+            ) AS s
+            LEFT JOIN (
+                SELECT
+                    {t_row} AS _k,
+                    count(*) AS _have
+                FROM {target} AS t
+                GROUP BY 1
+            ) AS h USING (_k)
+            WHERE s._n > coalesce(h._have, 0)
+            """
         ).format(
             target=target_name,
             cols=cols,
@@ -265,13 +337,17 @@ def _copy_table(
             s_row=_row_text("s", names),
             t_row=_row_text("t", names),
         )
+
     inserted = tgt.execute(insert).rowcount
 
     tgt.execute("SET CONSTRAINTS ALL IMMEDIATE")
-    for trigger in triggers:
-        tgt.execute(sql.SQL("ALTER TABLE {} ENABLE TRIGGER {}").format(target_name, sql.Identifier(trigger)))
 
-    return {"source_rows": staged, "rows_inserted": inserted, "conflicting_rows": conflicts}
+    return {
+        "source_rows": staged,
+        "rows_inserted": inserted,
+        "rows_already_present": max(staged - inserted, 0),
+        "conflicting_rows": conflicts,
+    }
 
 
 def _row_text(alias: str, columns: list[str]) -> sql.Composable:

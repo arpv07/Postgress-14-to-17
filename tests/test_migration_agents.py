@@ -17,14 +17,18 @@ def test_only_lossless_type_changes_are_allowed():
     assert not is_safe_widening("text", "character varying(50)")
 
 
-def test_existing_table_comparison():
+def test_existing_table_comparison_proposes_safe_reconciliation():
     source = Table("t", [_col("id"), _col("name", "text"), _col("qty", "bigint")])
     target = Table("t", [_col("id"), _col("qty", "integer"), _col("extra", not_null=True)])
 
     diff = compare_table(source, target)
 
     assert diff["missing_columns"] == ["name"]
-    assert len(diff["blockers"]) == 2
+    assert diff["blockers"] == []
+    assert [change["kind"] for change in diff["schema_changes"]] == [
+        "alter_type",
+        "drop_not_null",
+    ]
 
 
 def test_nothing_writes_to_target_before_the_approval_gate():

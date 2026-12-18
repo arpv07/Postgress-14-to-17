@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -56,11 +57,19 @@ class NullLLMProvider:
 class OpenAICompatibleHTTPProvider:
     name = "openai_compatible"
 
-    def __init__(self, base_url: str, api_key: str, model: str, timeout_seconds: int = 20) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout_seconds: int = 20,
+        name: str = "openai_compatible",
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout_seconds = timeout_seconds
+        self.name = name
 
     def generate_json(self, system_prompt: str, user_prompt: str) -> str:
         url = f"{self.base_url}/chat/completions"
@@ -74,26 +83,26 @@ class OpenAICompatibleHTTPProvider:
             ],
         }
         body_bytes = json.dumps(payload).encode("utf-8")
-        req = Request(
-            url=url,
-            data=body_bytes,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-        )
-        with urlopen(req, timeout=self.timeout_seconds) as resp:
-            raw_text = resp.read().decode("utf-8")
+        for attempt in range(3):
+            req = Request(
+                url=url,
+                data=body_bytes,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+            )
+            try:
+                with urlopen(req, timeout=self.timeout_seconds) as resp:
+                    raw_text = resp.read().decode("utf-8")
+                break
+            except HTTPError as exc:
+                if exc.code not in {429, 500, 502, 503, 504} or attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
         parsed = json.loads(raw_text)
         choices = parsed.get("choices") or []
-        if not choices:
-            raise ValueError("LLM response contained no choices.")
-        message = choices[0].get("message") or {}
-        content = message.get("content")
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("LLM response message content was empty.")
-        return content
 
 
 class LLMService:
@@ -164,26 +173,6 @@ class LLMService:
                 items=fallback_payload.items,
             )
 
-        active_provider = provider
-        if active_provider is None:
-            if settings.llm_provider == "openai_compatible" and settings.llm_api_key:
-                active_provider = OpenAICompatibleHTTPProvider(
-                    base_url=settings.llm_base_url,
-                    api_key=settings.llm_api_key,
-                    model=settings.llm_model,
-                    timeout_seconds=settings.llm_timeout_seconds,
-                )
-            else:
-                return LlmAdvisoryResult(
-                    provider_used=settings.llm_provider,
-                    model_used=settings.llm_model,
-                    llm_invoked=False,
-                    validation_passed=True,
-                    fallback_reason="No LLM API key configured; returned deterministic advisory fallback.",
-                    overall_guidance=fallback_payload.overall_guidance,
-                    items=fallback_payload.items,
-                )
-
         user_prompt = json.dumps(
             {
                 "source_version": compat_report.source_version,
@@ -192,35 +181,83 @@ class LLMService:
             }
         )
 
-        try:
-            raw_output = active_provider.generate_json(cls.SYSTEM_PROMPT, user_prompt)
-            parsed_dict = cls._extract_json_object(raw_output)
-            validated = LlmAdvisoryPayload.model_validate(parsed_dict)
-            # Enforce review-only invariants regardless of raw model response
-            enforced_items = [
-                item.model_copy(update={"proposal_only": True, "requires_human_review": True})
-                for item in validated.items
-            ]
+        provider_chain: list[LLMProvider] = []
+        if provider is not None:
+            provider_chain.append(provider)
+        else:
+            supported = {"openai", "openai_compatible", "groq", "openrouter", "gemini"}
+            if settings.llm_api_key and settings.llm_provider in supported:
+                provider_chain.append(
+                    OpenAICompatibleHTTPProvider(
+                        base_url=settings.llm_base_url,
+                        api_key=settings.llm_api_key,
+                        model=settings.llm_model,
+                        timeout_seconds=settings.llm_timeout_seconds,
+                        name=settings.llm_provider,
+                    )
+                )
+            if (
+                settings.llm_fallback_enabled
+                and settings.llm_fallback_api_key
+                and settings.llm_fallback_provider in supported
+            ):
+                provider_chain.append(
+                    OpenAICompatibleHTTPProvider(
+                        base_url=settings.llm_fallback_base_url,
+                        api_key=settings.llm_fallback_api_key,
+                        model=settings.llm_fallback_model,
+                        timeout_seconds=settings.llm_fallback_timeout_seconds,
+                        name=settings.llm_fallback_provider,
+                    )
+                )
+
+        if not provider_chain:
             return LlmAdvisoryResult(
-                provider_used=active_provider.name,
-                model_used=getattr(active_provider, "model", settings.llm_model),
-                llm_invoked=True,
+                provider_used=settings.llm_provider,
+                model_used=settings.llm_model,
+                llm_invoked=False,
                 validation_passed=True,
-                fallback_reason=None,
-                proposal_only=True,
-                requires_human_review=True,
-                overall_guidance=validated.overall_guidance,
-                items=enforced_items,
-            )
-        except (ValueError, KeyError, TypeError, ValidationError, HTTPError, URLError, OSError) as exc:
-            return LlmAdvisoryResult(
-                provider_used=active_provider.name,
-                model_used=getattr(active_provider, "model", settings.llm_model),
-                llm_invoked=True,
-                validation_passed=False,
-                fallback_reason=f"LLM output failed validation or request error ({exc}); used deterministic fallback.",
-                proposal_only=True,
-                requires_human_review=True,
+                fallback_reason="No LLM API key configured; returned deterministic advisory fallback.",
                 overall_guidance=fallback_payload.overall_guidance,
                 items=fallback_payload.items,
             )
+
+        failures: list[str] = []
+        for active_provider in provider_chain:
+            try:
+                raw_output = active_provider.generate_json(cls.SYSTEM_PROMPT, user_prompt)
+                parsed_dict = cls._extract_json_object(raw_output)
+                validated = LlmAdvisoryPayload.model_validate(parsed_dict)
+                enforced_items = [
+                    item.model_copy(update={"proposal_only": True, "requires_human_review": True})
+                    for item in validated.items
+                ]
+                return LlmAdvisoryResult(
+                    provider_used=active_provider.name,
+                    model_used=getattr(active_provider, "model", settings.llm_model),
+                    llm_invoked=True,
+                    validation_passed=True,
+                    fallback_reason=None,
+                    proposal_only=True,
+                    requires_human_review=True,
+                    overall_guidance=validated.overall_guidance,
+                    items=enforced_items,
+                )
+            except (ValueError, KeyError, TypeError, ValidationError, HTTPError, URLError, OSError) as exc:
+                failures.append(f"{active_provider.name}: {exc}")
+
+        last_provider = provider_chain[-1]
+        return LlmAdvisoryResult(
+            provider_used=last_provider.name,
+            model_used=getattr(last_provider, "model", settings.llm_model),
+            llm_invoked=True,
+            validation_passed=False,
+            fallback_reason=(
+                "LLM providers failed "
+                f"({'; '.join(failures)}); used deterministic fallback."
+            ),
+            proposal_only=True,
+            requires_human_review=True,
+            overall_guidance=fallback_payload.overall_guidance,
+            items=fallback_payload.items,
+        )

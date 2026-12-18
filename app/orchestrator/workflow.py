@@ -54,6 +54,7 @@ def _default_executors(db: Session | None = None) -> dict[str, TaskExecutor]:
             "status": "compatibility_evaluated",
             "findings_count": out["findings_count"],
             "compatibility_report": out["compatibility_report"],
+            "llm_advisory": out.get("llm_advisory"),
         }
 
     def remediation_step(task: WorkflowTask, ctx: dict[str, Any]) -> dict[str, Any]:
@@ -77,12 +78,7 @@ def _default_executors(db: Session | None = None) -> dict[str, TaskExecutor]:
         }
 
     def reporting_step(task: WorkflowTask, ctx: dict[str, Any]) -> dict[str, Any]:
-        out = _with_session(AgentMigrationBridge.run_validation_and_report_task, task)
-        return {
-            "step": task.task_key,
-            "report_status": "ready",
-            "report": out["report"],
-        }
+        return _with_session(AgentMigrationBridge.run_readiness_report_task, task)
 
     def migration_step(task: WorkflowTask, ctx: dict[str, Any]) -> dict[str, Any]:
         return _with_session(

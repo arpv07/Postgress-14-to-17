@@ -46,19 +46,44 @@ class ColumnMappingAgent:
     @staticmethod
     def propose(source: Table, target: Table) -> Proposal:
         settings = get_settings()
-        if not (settings.llm_enabled and settings.llm_api_key):
-            raise MappingUnavailable("AI mapping is off. Set LLM_ENABLED=true and LLM_API_KEY in .env.")
-        provider = OpenAICompatibleHTTPProvider(
-            base_url=settings.llm_base_url,
-            api_key=settings.llm_api_key,
-            model=settings.llm_model,
-            timeout_seconds=settings.llm_timeout_seconds,
-        )
+        if not settings.llm_enabled:
+            raise MappingUnavailable("AI mapping is off. Set LLM_ENABLED=true in .env.")
+
+        providers = []
+        if settings.llm_api_key:
+            providers.append(
+                OpenAICompatibleHTTPProvider(
+                    base_url=settings.llm_base_url,
+                    api_key=settings.llm_api_key,
+                    model=settings.llm_model,
+                    timeout_seconds=settings.llm_timeout_seconds,
+                    name=settings.llm_provider,
+                )
+            )
+        if settings.llm_fallback_enabled and settings.llm_fallback_api_key:
+            providers.append(
+                OpenAICompatibleHTTPProvider(
+                    base_url=settings.llm_fallback_base_url,
+                    api_key=settings.llm_fallback_api_key,
+                    model=settings.llm_fallback_model,
+                    timeout_seconds=settings.llm_fallback_timeout_seconds,
+                    name=settings.llm_fallback_provider,
+                )
+            )
+        if not providers:
+            raise MappingUnavailable("No LLM API key configured. Set LLM_API_KEY or LLM_FALLBACK_API_KEY.")
+
         prompt = json.dumps(
             {"table": source.name, "source_columns": _describe(source), "target_columns": _describe(target)}
         )
-        raw = provider.generate_json(SYSTEM_PROMPT, prompt)
-        return Proposal.model_validate(LLMService._extract_json_object(raw))
+        failures = []
+        for provider in providers:
+            try:
+                raw = provider.generate_json(SYSTEM_PROMPT, prompt)
+                return Proposal.model_validate(LLMService._extract_json_object(raw))
+            except (URLError, OSError, ValueError, KeyError, TypeError) as exc:
+                failures.append(f"{provider.name}: {exc}")
+        raise MappingUnavailable("All configured LLM providers failed: " + "; ".join(failures))
 
 
 def _required(col: Column) -> bool:

@@ -70,4 +70,5 @@ class ConsolidatedMigrationReport(BaseModel):
     configuration_report: ConfigurationReport
     validation_report: StaticValidationReport
     human_interventions_required: list[str] = Field(default_factory=list)
+    execution_summary: dict[str, Any] | None = None
     readiness_status: str  # ready_with_review | blocked_or_needs_attention

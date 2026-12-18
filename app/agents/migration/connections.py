@@ -46,10 +46,12 @@ def source_connection() -> Iterator[psycopg.Connection]:
 
 
 @contextmanager
-def target_connection() -> Iterator[psycopg.Connection]:
-    """One transaction per agent: commits on success, rolls back on any error."""
+def target_connection(*, read_only: bool = False) -> Iterator[psycopg.Connection]:
+    """Target transaction; inspection callers can mark it read-only."""
     _, target = database_urls()
     with _connect(target) as conn:
+        if read_only:
+            conn.read_only = True
         _qualify_everything(conn)
         yield conn
 

@@ -26,10 +26,14 @@ from app.agents.specialized import (
     ValidationAgent,
 )
 from app.core.config import get_settings
+from app.models.agents_output import ConsolidatedMigrationReport
 from app.models.input_source import InputSource
 from app.models.ir import IRColumn, IRRoutine, IRTable, NormalizedDatabaseIR
 from app.models.orchestration import MigrationWorkflow, WorkflowTask
+from app.models.project import MigrationProject
 from app.orchestrator.recovery import TransientTaskError
+from app.services.reporting_service import ReportingService
+from app.services.llm_service import LLMService
 
 
 class AgentMigrationBridge:
@@ -185,12 +189,19 @@ class AgentMigrationBridge:
             return {
                 "compatibility_report": compat_out["compatibility_report"],
                 "findings_count": len(findings),
+                "llm_advisory": compat_out.get("llm_advisory"),
             }
         ir = cls._resolve_ir(db, workflow)
         report = CompatibilityAnalysisAgent.analyze(ir)
+        settings = get_settings()
+        advisory = LLMService.generate_advisory(
+            report,
+            use_llm=settings.llm_enabled and bool(report.findings),
+        )
         return {
             "compatibility_report": report.model_dump(mode="json"),
             "findings_count": len(report.findings),
+            "llm_advisory": advisory.model_dump(mode="json"),
         }
 
     @classmethod
@@ -281,4 +292,49 @@ class AgentMigrationBridge:
         return {
             "validation": val_report.model_dump(mode="json"),
             "report": consolidated.model_dump(mode="json"),
+        }
+
+    @classmethod
+    def run_readiness_report_task(cls, db: Session, workflow: MigrationWorkflow) -> dict[str, Any]:
+        """Generate and persist the final workflow report and migration results."""
+        assessment = cls.run_validation_and_report_task(db, workflow)
+        report = ConsolidatedMigrationReport.model_validate(assessment["report"])
+
+        outputs = (workflow.checkpoint_json or {}).get("task_outputs") or {}
+        migration_tables = (outputs.get("migrate_table_data") or {}).get("tables") or []
+        validation = outputs.get("post_migration_validation") or {}
+        validated_tables = validation.get("tables") or []
+        execution_summary = {
+            "workflow_id": workflow.id,
+            "migration_status": "verified" if validation.get("passed") else "completed_with_issues",
+            "tables_total": len(validated_tables),
+            "tables_verified": sum(1 for table in validated_tables if table.get("ok")),
+            "rows_inserted": sum(
+                row.get("rows_inserted", 0)
+                for row in migration_tables
+                if isinstance(row.get("rows_inserted", 0), int)
+            ),
+            "routines_verified": validation.get("routines_verified", 0),
+            "routines_total": validation.get("routines_total", 0),
+            "issues": validation.get("issues", []),
+        }
+        report = report.model_copy(update={"execution_summary": execution_summary})
+
+        project = db.get(MigrationProject, workflow.project_id)
+        input_source = db.get(InputSource, workflow.input_id)
+        if project is None or input_source is None:
+            raise ValueError("Cannot persist the workflow report: project or input source was not found.")
+
+        json_path, html_path = ReportingService.persist_report(
+            db,
+            project,
+            input_source,
+            report,
+            metadata_updates={"workflow_id": workflow.id},
+        )
+        return {
+            "report_status": "generated",
+            "report": report.model_dump(mode="json"),
+            "json_report_path": str(json_path),
+            "html_report_path": str(html_path),
         }

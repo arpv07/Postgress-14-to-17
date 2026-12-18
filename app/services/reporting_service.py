@@ -64,6 +64,12 @@ class ReportingService:
         gates_html = "".join(
             f"<li>{esc(item)}</li>" for item in report.human_interventions_required
         ) or "<li>None recorded.</li>"
+        execution_html = ""
+        if report.execution_summary is not None:
+            execution_html = (
+                "<h2>Migration execution</h2>"
+                f"<pre>{esc(json.dumps(report.execution_summary, indent=2))}</pre>"
+            )
 
         validation_notes = "".join(
             f"<li><strong>{esc(c.check_name)}</strong> ({'PASS' if c.passed else 'FAIL'}): {esc(c.detail)}</li>"
@@ -95,6 +101,8 @@ class ReportingService:
        (Runtime PG17 Verified: {esc(str(report.validation_report.runtime_pg17_verified))})</p>
   </div>
 
+  {execution_html}
+
   <h2>Human Interventions &amp; Dump Limitations</h2>
   <ul>{gates_html}</ul>
 
@@ -117,6 +125,40 @@ class ReportingService:
 </body>
 </html>
 """
+
+    @classmethod
+    def persist_report(
+        cls,
+        db: Session,
+        project: MigrationProject,
+        input_source: InputSource,
+        report: ConsolidatedMigrationReport,
+        *,
+        version_tag: str = "v1",
+        metadata_updates: dict[str, Any] | None = None,
+    ) -> tuple[Path, Path]:
+        json_path, html_path = cls.report_paths(project.id, input_source.id, version_tag)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(
+            json.dumps(report.model_dump(mode="json"), indent=2),
+            encoding="utf-8",
+        )
+        html_path.write_text(cls.render_html(report), encoding="utf-8")
+
+        metadata = dict(input_source.metadata_json or {})
+        metadata.update(metadata_updates or {})
+        metadata["assessment_json_path"] = str(json_path)
+        metadata["assessment_html_path"] = str(html_path)
+        metadata["readiness_status"] = report.readiness_status
+        input_source.metadata_json = metadata
+        try:
+            db.commit()
+            db.refresh(input_source)
+        except SQLAlchemyError:
+            db.rollback()
+            raise
+
+        return json_path, html_path
 
     @classmethod
     def run_full_assessment(
@@ -164,27 +206,16 @@ class ReportingService:
             validation_report=validation_report,
         )
 
-        json_path, html_path = cls.report_paths(project.id, input_source.id, version_tag=version_tag)
-        json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(
-            json.dumps(consolidated.model_dump(mode="json"), indent=2),
-            encoding="utf-8",
-        )
-        html_path.write_text(cls.render_html(consolidated), encoding="utf-8")
-
         meta["ir_artifact_path"] = str(ir_path)
         meta["compatibility_report_path"] = str(compat_path)
-        meta["assessment_json_path"] = str(json_path)
-        meta["assessment_html_path"] = str(html_path)
-        meta["readiness_status"] = consolidated.readiness_status
-        input_source.metadata_json = meta
-
-        try:
-            db.commit()
-            db.refresh(input_source)
-        except SQLAlchemyError:
-            db.rollback()
-            raise
+        json_path, html_path = cls.persist_report(
+            db,
+            project,
+            input_source,
+            consolidated,
+            version_tag=version_tag,
+            metadata_updates=meta,
+        )
 
         return consolidated, json_path, html_path
 

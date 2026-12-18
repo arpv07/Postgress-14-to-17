@@ -34,16 +34,76 @@ class ConstraintAgent:
             usable = [t for n, t in source.items() if n not in blocked and n in target]
 
             # Columns added to existing tables: restore default and NOT NULL.
+            
+            # Apply defaults, but never backfill existing target rows.
+            # A NOT NULL constraint is applied only when all existing
+            # target rows already satisfy it.
             for table in usable:
                 for name in added.get(table.name, []):
                     column = table.column(name)
-                    alter = sql.SQL("ALTER TABLE {} ALTER COLUMN {} ").format(
-                        sql.Identifier(schema, table.name), sql.Identifier(name)
+
+                    alter = sql.SQL(
+                        "ALTER TABLE {} ALTER COLUMN {} "
+                    ).format(
+                        sql.Identifier(schema, table.name),
+                        sql.Identifier(name),
                     )
+
                     if column.default is not None:
-                        attempt(f"default {table.name}.{name}", alter + sql.SQL("SET DEFAULT " + column.default))
+                        attempt(
+                            f"default {table.name}.{name}",
+                            alter + sql.SQL(
+                                "SET DEFAULT " + column.default
+                            ),
+                        )
+
                     if column.not_null:
-                        attempt(f"not null {table.name}.{name}", alter + sql.SQL("SET NOT NULL"))
+                        try:
+                            null_count = tgt.execute(
+                                sql.SQL(
+                                    """
+                                    SELECT count(*)
+                                    FROM {}
+                                    WHERE {} IS NULL
+                                    """
+                                ).format(
+                                    sql.Identifier(schema, table.name),
+                                    sql.Identifier(name),
+                                )
+                            ).fetchone()[0]
+
+                            if null_count:
+                                failed.append(
+                                    {
+                                        "object": (
+                                            f"not null {table.name}.{name}"
+                                        ),
+                                        "error": (
+                                            f"{null_count} existing target "
+                                            "row(s) contain NULL. "
+                                            "NOT NULL was not applied; "
+                                            "existing rows were not modified."
+                                        ),
+                                    }
+                                )
+                            else:
+                                attempt(
+                                    f"not null {table.name}.{name}",
+                                    alter + sql.SQL("SET NOT NULL"),
+                                )
+
+                        except psycopg.Error as exc:
+                            failed.append(
+                                {
+                                    "object": (
+                                        f"not null {table.name}.{name}"
+                                    ),
+                                    "error": (
+                                        exc.diag.message_primary
+                                        or str(exc)
+                                    ),
+                                }
+                            )
 
             # Primary keys and unique constraints first, foreign keys last.
             order = {"p": 0, "u": 1, "x": 2, "c": 3, "f": 4}

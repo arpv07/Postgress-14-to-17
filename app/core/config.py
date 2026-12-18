@@ -30,6 +30,12 @@ class Settings(BaseSettings):
     llm_api_key: str | None = None
     llm_model: str = "gpt-4o-mini"
     llm_timeout_seconds: int = 20
+    llm_fallback_enabled: bool = True
+    llm_fallback_provider: str = "groq"
+    llm_fallback_base_url: str = "https://api.groq.com/openai/v1"
+    llm_fallback_api_key: str | None = None
+    llm_fallback_model: str = "llama-3.3-70b-versatile"
+    llm_fallback_timeout_seconds: int = 20
     source_postgres_url: str | None = None
     target_postgres_url: str | None = None
 

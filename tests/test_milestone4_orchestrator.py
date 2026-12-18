@@ -18,7 +18,9 @@ from app.orchestrator.workflow import WorkflowOrchestrator, _default_executors
 @pytest.fixture()
 def env_and_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_file = tmp_path / "test_m4.db"
+    artifacts_dir = tmp_path / "artifacts"
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file}")
+    monkeypatch.setenv("ARTIFACTS_DIR", str(artifacts_dir))
     monkeypatch.setenv("APP_ENV", "development")
     get_settings.cache_clear()
 
@@ -103,10 +105,29 @@ def test_workflow_pauses_at_human_gate_and_completes_after_approval(env_and_sess
     )
     assert approve_resp.status_code == 200
     final_wf = approve_resp.json()
-    assert final_wf["status"] == "completed"
+    assert final_wf["status"] == "completed", final_wf["last_error"]
     final_tasks = {t["task_key"]: t for t in final_wf["tasks"]}
     assert final_tasks["validation_and_gate"]["status"] == "completed"
     assert final_tasks["readiness_report"]["status"] == "completed"
+    report_output = final_tasks["readiness_report"]["output"]
+    assert report_output["report_status"] == "generated"
+    assert Path(report_output["json_report_path"]).exists()
+    assert Path(report_output["html_report_path"]).exists()
+    assert report_output["report"]["execution_summary"]["workflow_id"] == workflow_id
+
+    json_report = client.get(
+        f"/api/v1/projects/{project_id}/inputs/{input_id}/report",
+        params={"format": "json"},
+    )
+    assert json_report.status_code == 200
+    assert json_report.json()["execution_summary"]["workflow_id"] == workflow_id
+
+    html_report = client.get(
+        f"/api/v1/projects/{project_id}/inputs/{input_id}/report",
+        params={"format": "html"},
+    )
+    assert html_report.status_code == 200
+    assert "Migration execution" in html_report.text
 
 
 def test_transient_retry_and_restart_recovery_preserves_completed_tasks(env_and_session):
@@ -146,6 +167,6 @@ def test_transient_retry_and_restart_recovery_preserves_completed_tasks(env_and_
 
         # Approve gate and recover after restart
         resumed = orch.resolve_human_approval(db, wf.id, "validation_and_gate", approved=True)
-        assert resumed.status == "completed"
+        assert resumed.status == "completed", resumed.last_error
         assert attempts["compatibility_analysis"] == 2
         assert "validate_and_discover" in (resumed.checkpoint_json or {}).get("completed_tasks", [])
